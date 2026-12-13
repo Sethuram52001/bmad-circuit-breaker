@@ -61,4 +61,7 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Println("Next call succeeded with the breaker closed")
+	metrics := breaker.Metrics()
+	fmt.Printf("Transitions: Closed to Open=%d, Open to Half-open=%d, Half-open to Closed=%d, Half-open to Open=%d\n",
+		metrics.ClosedToOpen, metrics.OpenToHalfOpen, metrics.HalfOpenToClosed, metrics.HalfOpenToOpen)
 }

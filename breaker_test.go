@@ -103,10 +103,32 @@ func TestStreakResetAndInstanceIsolation(t *testing.T) {
 	run(t, b, errDependency)
 	reject(t, b)
 	run(t, other, nil)
+	if got := other.Metrics(); got != (Metrics{}) {
+		t.Fatalf("second breaker inherited metrics: %+v", got)
+	}
+}
+
+func TestMetricsAccumulateAcrossCycles(t *testing.T) {
+	b, clock := newTestBreaker(t, 1)
+	for range 2 {
+		run(t, b, errDependency)
+		clock.advance(testCooldown)
+		run(t, b, errDependency)
+		clock.advance(testCooldown)
+		run(t, b, nil)
+	}
+	want := Metrics{ClosedToOpen: 2, OpenToHalfOpen: 4, HalfOpenToClosed: 2, HalfOpenToOpen: 2}
+	if got := b.Metrics(); got != want {
+		t.Fatalf("metrics after two cycles = %+v, want %+v", got, want)
+	}
 }
 
 func TestProbeContentionAndRecovery(t *testing.T) {
 	b, clock := newTestBreaker(t, 2)
+	initial := b.Metrics()
+	if initial != (Metrics{}) {
+		t.Fatalf("initial metrics = %+v, want zero", initial)
+	}
 	run(t, b, errDependency)
 	clock.advance(time.Second)
 	finishTrip := holdCall(t, b, errDependency)
@@ -129,6 +151,10 @@ func TestProbeContentionAndRecovery(t *testing.T) {
 	for range callers {
 		workers.Go(func() {
 			<-start
+			snapshot := b.Metrics()
+			if snapshot.ClosedToOpen != 1 || snapshot.OpenToHalfOpen > 1 || snapshot.HalfOpenToClosed != 0 || snapshot.HalfOpenToOpen != 0 {
+				t.Errorf("unexpected metrics during contention: %+v", snapshot)
+			}
 			results <- b.Execute(t.Context(), func(context.Context) error {
 				entered <- struct{}{}
 				<-release
@@ -155,6 +181,10 @@ func TestProbeContentionAndRecovery(t *testing.T) {
 	if admitted != 1 {
 		t.Fatal("no probe was admitted")
 	}
+	probing := b.Metrics()
+	if want := (Metrics{ClosedToOpen: 1, OpenToHalfOpen: 1}); probing != want {
+		t.Fatalf("metrics while probing = %+v, want %+v", probing, want)
+	}
 	// Send a value to release this probe. Cleanup closes the channel on failure.
 	release <- struct{}{}
 	if err := <-results; err != nil {
@@ -162,6 +192,10 @@ func TestProbeContentionAndRecovery(t *testing.T) {
 	}
 	run(t, b, errDependency)
 	run(t, b, nil)
+	recovered := b.Metrics()
+	if want := (Metrics{ClosedToOpen: 1, OpenToHalfOpen: 1, HalfOpenToClosed: 1}); recovered != want {
+		t.Fatalf("metrics after recovery = %+v, want %+v", recovered, want)
+	}
 }
 
 func TestFailedProbeRestartsCooldownAtCompletion(t *testing.T) {
@@ -204,6 +238,9 @@ func TestFailedProbeRestartsCooldownAtCompletion(t *testing.T) {
 			clock.advance(time.Nanosecond)
 			run(t, b, nil)
 			run(t, b, nil)
+			if got, want := b.Metrics(), (Metrics{ClosedToOpen: 1, OpenToHalfOpen: 2, HalfOpenToClosed: 1, HalfOpenToOpen: 1}); got != want {
+				t.Fatalf("metrics = %+v, want %+v", got, want)
+			}
 		})
 	}
 }
@@ -282,7 +319,11 @@ func TestLateClosedCompletion(t *testing.T) {
 				}
 
 				wantFailures, wantProbeAt, wantGeneration := b.failures, b.probeAt, b.generation
+				wantMetrics := b.Metrics()
 				finishOldCall()
+				if got := b.Metrics(); got != wantMetrics {
+					t.Fatalf("late completion changed metrics: got %+v, want %+v", got, wantMetrics)
+				}
 				if b.state != phase.state || b.failures != wantFailures || b.probeAt != wantProbeAt || b.generation != wantGeneration {
 					t.Fatalf("late completion modified breaker: state=%d failures=%d probeAt=%s generation=%d", b.state, b.failures, b.probeAt, b.generation)
 				}

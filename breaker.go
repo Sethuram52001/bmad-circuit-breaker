@@ -19,6 +19,14 @@ const (
 	halfOpen
 )
 
+// Metrics holds the cumulative transition counts for one breaker.
+type Metrics struct {
+	ClosedToOpen     uint64
+	OpenToHalfOpen   uint64
+	HalfOpenToClosed uint64
+	HalfOpenToOpen   uint64
+}
+
 // Breaker controls access to one dependency. Construct it with New.
 type Breaker struct {
 	mu               sync.Mutex
@@ -30,6 +38,7 @@ type Breaker struct {
 	generation uint64
 	failures   int
 	probeAt    time.Time
+	metrics    Metrics
 }
 
 // New constructs a closed breaker. Both failureThreshold and cooldown must
@@ -39,6 +48,14 @@ func New(failureThreshold int, cooldown time.Duration) (*Breaker, error) {
 		return nil, errors.New("failure threshold and cooldown must be positive")
 	}
 	return &Breaker{failureThreshold: failureThreshold, cooldown: cooldown, now: time.Now}, nil
+}
+
+// Metrics returns a consistent copy of the breaker's transition counts.
+// Counts start at zero and can be read while operations are running.
+func (b *Breaker) Metrics() Metrics {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.metrics
 }
 
 // Execute passes ctx through to the operation if admitted and returns the
@@ -102,6 +119,18 @@ func (b *Breaker) complete(generation uint64, succeeded bool) {
 
 // transition is called with mu held.
 func (b *Breaker) transition(next state) {
+	switch next {
+	case closed:
+		b.metrics.HalfOpenToClosed++
+	case open:
+		if b.state == halfOpen {
+			b.metrics.HalfOpenToOpen++
+		} else {
+			b.metrics.ClosedToOpen++
+		}
+	case halfOpen:
+		b.metrics.OpenToHalfOpen++
+	}
 	b.state = next
 	b.generation++
 	if next == open {
